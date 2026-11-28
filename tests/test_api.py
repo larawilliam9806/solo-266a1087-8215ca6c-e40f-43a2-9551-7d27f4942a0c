@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.manager import ModelManager
-from util import write_model
+from util import atomic_replace_model, write_model
 
 
 def make_client(model_dir, limit=1 << 20) -> TestClient:
@@ -71,3 +71,35 @@ def test_models_and_stats_endpoints(model_dir):
         st = c.get("/stats").json()
         assert st["used_bytes"] == listing[0]["size_bytes"]
         assert st["memory_limit_bytes"] == 1 << 20
+
+
+def test_bad_weights_500_cached_and_atomic_replace_recovers(model_dir):
+    write_model(model_dir, "a")
+    (model_dir / "broken.npz").write_bytes(b"not an npz at all")
+    with make_client(model_dir) as c:
+        r = c.post("/infer", json={"model": "a", "features": [0.0] * 8})
+        assert r.status_code == 200
+
+        r = c.post("/infer", json={"model": "broken", "features": [0.0] * 8})
+        assert r.status_code == 500
+        detail = r.json()["detail"]
+
+        # Repeated requests for the same bad file return the same error
+        # and leave the resident model and the memory ledger untouched.
+        for _ in range(3):
+            r = c.post("/infer", json={"model": "broken", "features": [0.0] * 8})
+            assert r.status_code == 500
+            assert r.json()["detail"] == detail
+
+        states = {m["name"]: m["state"] for m in c.get("/models").json()["models"]}
+        assert states["a"] == "resident"
+        assert states["broken"] == "failed"
+        st = c.get("/stats").json()
+        assert st["cached_bad_files"] == 1
+        assert st["reserved_bytes"] == 0
+
+        # Atomic replacement (new inode) -> next cold load reads the new file.
+        atomic_replace_model(model_dir, "broken")
+        r = c.post("/infer", json={"model": "broken", "features": [0.0] * 8})
+        assert r.status_code == 200
+        assert r.json()["label"].startswith("broken_cls")

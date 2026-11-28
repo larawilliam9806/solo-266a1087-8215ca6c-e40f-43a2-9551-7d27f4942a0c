@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -16,7 +17,7 @@ from app.manager import (
     ModelManager,
     UnknownModelError,
 )
-from util import features, write_model
+from util import atomic_replace_model, features, write_model
 
 
 def run(coro):
@@ -107,10 +108,11 @@ def test_resident_models_keep_inferring_while_another_loads(
 
     orig = LinearClassifier.from_npz
 
-    def slow_load(path):
-        if path.stem == "b":
+    def slow_load(source):
+        # from_npz receives the already-open weight file.
+        if Path(source.name).stem == "b":
             time.sleep(0.4)
-        return orig(path)
+        return orig(source)
 
     monkeypatch.setattr(
         LinearClassifier, "from_npz", staticmethod(slow_load)
@@ -153,6 +155,234 @@ def test_load_failure_reaches_all_waiters_and_releases_reservation(model_dir):
         write_model(model_dir, "bad")
         idx, label, _ = await mgr.infer("bad", features())
         assert label == f"bad_cls{idx}"
+
+    run(scenario())
+
+
+# ------------------------------------------------------- bad-file caching
+
+
+def test_bad_file_error_is_cached_and_skips_read_reservation_and_eviction(
+    model_dir, monkeypatch
+):
+    size_a = write_model(model_dir, "a")
+    (model_dir / "bad.npz").write_bytes(b"this is not a real npz file")
+    size_bad = (model_dir / "bad.npz").stat().st_size
+    # Room for exactly one file: the first failed load legitimately evicts
+    # "a", but every *cached* failure afterwards must leave "a" alone.
+    mgr = ModelManager(model_dir, memory_limit_bytes=max(size_a, size_bad))
+
+    loaded_names = []
+    orig = LinearClassifier.from_npz
+
+    def counting_load(source):
+        loaded_names.append(Path(source.name).stem)
+        return orig(source)
+
+    monkeypatch.setattr(
+        LinearClassifier, "from_npz", staticmethod(counting_load)
+    )
+
+    async def scenario():
+        await mgr.infer("a", features())  # a becomes resident
+        with pytest.raises(ModelLoadError) as first:
+            await mgr.infer("bad", features())
+        assert loaded_names.count("bad") == 1
+        st = await mgr.stats()
+        assert st["reserved_bytes"] == 0
+        assert st["cached_bad_files"] == 1
+
+        await mgr.infer("a", features())  # a is resident again
+        for _ in range(3):
+            with pytest.raises(ModelLoadError) as again:
+                await mgr.infer("bad", features())
+            assert str(again.value) == str(first.value), "same load error"
+        assert loaded_names.count("bad") == 1, "bad file must not be re-read"
+        st = await mgr.stats()
+        assert st["reserved_bytes"] == 0, "no reservation for a cached error"
+        assert [m["name"] for m in st["resident_models"]] == ["a"], (
+            "a cached bad-file error must not evict resident models"
+        )
+        # The resident model keeps inferring throughout.
+        idx, label, _ = await mgr.infer("a", features())
+        assert label == f"a_cls{idx}"
+
+    run(scenario())
+
+
+def test_concurrent_waiters_share_one_failure_and_later_requests_use_cache(
+    model_dir,
+):
+    (model_dir / "bad.npz").write_bytes(b"not an npz")
+    mgr = ModelManager(model_dir, memory_limit_bytes=1 << 20)
+
+    async def scenario():
+        results = await asyncio.gather(
+            *[mgr.infer("bad", features()) for _ in range(4)],
+            return_exceptions=True,
+        )
+        assert all(isinstance(r, ModelLoadError) for r in results)
+        assert len({str(r) for r in results}) == 1, "same error for all"
+        # A late request gets the cached copy of that very error.
+        with pytest.raises(ModelLoadError) as late:
+            await mgr.infer("bad", features())
+        assert str(late.value) == str(results[0])
+
+    run(scenario())
+
+
+def test_transient_open_failure_is_not_cached_and_retryable(
+    model_dir, monkeypatch
+):
+    write_model(model_dir, "a")
+    mgr = ModelManager(model_dir, memory_limit_bytes=1 << 20)
+
+    orig_open = ModelManager._open_weight_file
+    attempts = {"n": 0}
+
+    def flaky_open(path):
+        attempts["n"] += 1
+        if attempts["n"] <= 2:
+            raise OSError("transient disk fault")
+        return orig_open(path)
+
+    monkeypatch.setattr(
+        ModelManager, "_open_weight_file", staticmethod(flaky_open)
+    )
+
+    async def scenario():
+        for _ in range(2):
+            with pytest.raises(ModelLoadError):
+                await mgr.infer("a", features())
+            st = await mgr.stats()
+            assert st["reserved_bytes"] == 0, "reservation must be released"
+            assert st["cached_bad_files"] == 0, "transient errors not cached"
+        # The fault is gone: the next request performs a real load.
+        idx, label, _ = await mgr.infer("a", features())
+        assert label == f"a_cls{idx}"
+        assert attempts["n"] == 3
+
+    run(scenario())
+
+
+def test_transient_read_failure_is_not_cached_and_retryable(
+    model_dir, monkeypatch
+):
+    write_model(model_dir, "a")
+    mgr = ModelManager(model_dir, memory_limit_bytes=1 << 20)
+
+    orig = LinearClassifier.from_npz
+    fail = {"on": True}
+
+    def flaky_load(source):
+        if fail["on"]:
+            raise OSError("interrupted read")
+        return orig(source)
+
+    monkeypatch.setattr(LinearClassifier, "from_npz", staticmethod(flaky_load))
+
+    async def scenario():
+        with pytest.raises(ModelLoadError):
+            await mgr.infer("a", features())
+        st = await mgr.stats()
+        assert st["reserved_bytes"] == 0
+        assert st["cached_bad_files"] == 0
+        fail["on"] = False
+        idx, label, _ = await mgr.infer("a", features())
+        assert label == f"a_cls{idx}"
+
+    run(scenario())
+
+
+# ----------------------------------------------------- atomic replacement
+
+
+def test_atomic_replacement_is_picked_up_by_next_cold_load(model_dir):
+    (model_dir / "m.npz").write_bytes(b"bad contents")
+    mgr = ModelManager(model_dir, memory_limit_bytes=1 << 20)
+
+    async def scenario():
+        with pytest.raises(ModelLoadError):
+            await mgr.infer("m", features())
+        assert (await mgr.stats())["cached_bad_files"] == 1
+        # Deploy a fixed file: temp file + atomic rename (new inode).
+        atomic_replace_model(model_dir, "m")
+        idx, label, _ = await mgr.infer("m", features())
+        assert label == f"m_cls{idx}"
+
+    run(scenario())
+
+
+def test_failure_is_attributed_to_the_file_actually_read(
+    model_dir, monkeypatch
+):
+    # v1 is bad. While its load is in flight the path is atomically
+    # replaced by a good v2. The in-flight load fails against v1, so the
+    # cached error must be recorded for v1 — the next request loads v2.
+    (model_dir / "m.npz").write_bytes(b"bad v1 contents")
+    mgr = ModelManager(model_dir, memory_limit_bytes=1 << 20)
+
+    orig = LinearClassifier.from_npz
+    started = threading.Event()
+    proceed = threading.Event()
+
+    def slow_load(source):
+        if not started.is_set():
+            started.set()  # the file is already open at this point
+            assert proceed.wait(timeout=10)
+        return orig(source)
+
+    monkeypatch.setattr(LinearClassifier, "from_npz", staticmethod(slow_load))
+
+    async def scenario():
+        t = asyncio.create_task(mgr.infer("m", features()))
+        while not started.is_set():
+            await asyncio.sleep(0.01)
+        # The load has opened v1; now swap the path to a good v2.
+        atomic_replace_model(model_dir, "m")
+        proceed.set()
+        with pytest.raises(ModelLoadError):
+            await t
+        # The failure was blamed on v1: v2 is loaded fresh, not blocked
+        # by a stale cache entry.
+        idx, label, _ = await mgr.infer("m", features())
+        assert label == f"m_cls{idx}"
+
+    run(scenario())
+
+
+def test_memory_accounting_uses_the_opened_file_bytes(model_dir, monkeypatch):
+    size_v1 = write_model(model_dir, "m", n_classes=4)
+    mgr = ModelManager(model_dir, memory_limit_bytes=size_v1)
+
+    orig = LinearClassifier.from_npz
+    swapped = {"done": False}
+
+    def swapping_load(source):
+        if not swapped["done"]:
+            swapped["done"] = True
+            # Replace the file *after* the load opened it: the in-flight
+            # load still reads — and must account — v1's bytes.
+            atomic_replace_model(model_dir, "m", n_classes=3)
+        return orig(source)
+
+    monkeypatch.setattr(
+        LinearClassifier, "from_npz", staticmethod(swapping_load)
+    )
+
+    async def scenario():
+        await mgr.infer("m", features())
+        size_v2 = (model_dir / "m.npz").stat().st_size
+        assert size_v2 != size_v1
+        st = await mgr.stats()
+        assert st["used_bytes"] == size_v1, "account the file actually opened"
+        # Evict m (load b into the freed slot), then cold-load m again:
+        # the next load reads v2 and accounts its byte count.
+        write_model(model_dir, "b")
+        await mgr.infer("b", features())
+        await mgr.infer("m", features())
+        st = await mgr.stats()
+        assert st["used_bytes"] == size_v2
 
     run(scenario())
 
@@ -235,10 +465,10 @@ def test_loading_models_count_against_the_limit(model_dir, monkeypatch):
 
     orig_load = LinearClassifier.from_npz
 
-    def slow_load(path):
-        if path.stem == "b":
+    def slow_load(source):
+        if Path(source.name).stem == "b":
             time.sleep(0.3)
-        return orig_load(path)
+        return orig_load(source)
 
     monkeypatch.setattr(LinearClassifier, "from_npz", staticmethod(slow_load))
 

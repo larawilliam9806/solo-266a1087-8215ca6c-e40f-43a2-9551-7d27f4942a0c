@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,21 @@ def write_model(
     path = directory / f"{name}.npz"
     np.savez(path, W=W, b=b, labels=labels)
     return path.stat().st_size
+
+
+def atomic_replace_model(
+    directory: Path, name: str, n_features: int = 8, n_classes: int = 3
+) -> int:
+    """Update ``<name>.npz`` the way deployments do: write a temp file,
+    then atomically rename it over the old path (new inode)."""
+    rng = np.random.default_rng(abs(hash((name, "replacement"))) % (2**32))
+    W = rng.standard_normal((n_features, n_classes)).astype(np.float32)
+    b = np.zeros(n_classes, dtype=np.float32)
+    labels = np.array([f"{name}_cls{i}" for i in range(n_classes)])
+    tmp = directory / f"{name}.replacement.npz"
+    np.savez(tmp, W=W, b=b, labels=labels)
+    os.replace(tmp, directory / f"{name}.npz")
+    return (directory / f"{name}.npz").stat().st_size
 
 
 def features(n: int = 8) -> np.ndarray:
